@@ -1,36 +1,48 @@
 /*
  * Aviso de desconexión laboral - complemento de Outlook (Smart Alerts / OnMessageSend)
- * Agrega el aviso al inicio del correo cuando se envía fuera del horario laboral:
- *   - Antes de las 7:45 a.m. o después de las 5:15 p.m. (hora del equipo)
- *   - Sábados y domingos (todo el día)
  *
- * Versión 1.2 (diagnóstico): escribe cada paso en la consola con el prefijo
- * [AvisoDesconexion] y nunca deja el envío colgado (try/catch + tiempo límite).
+ * Versión 2.0: ALERTA ANTES DE ENVIAR.
+ * Si el correo se envía fuera del horario laboral, Outlook muestra una alerta
+ * con el mensaje y dos botones:
+ *   - "Enviar de todos modos"  -> el correo se envía (sin modificar el contenido)
+ *   - "No enviar"              -> el correo vuelve al borrador
+ * Dentro del horario, el correo se envía normal sin ninguna alerta.
+ *
+ * Fuera de horario = antes de HORA_INICIO, después de HORA_FIN, o sábado/domingo.
+ * Se usa la hora del equipo del usuario.
+ *
+ * Requiere en el manifiesto: SendMode="PromptUser".
  */
 
 // ====== CONFIGURACIÓN ======
 var HORA_INICIO = { h: 7, m: 45 };   // 7:45 a.m.
 var HORA_FIN = { h: 17, m: 15 };     // 5:15 p.m.
 
-var MARCADOR = "tu jornada laboral y tu derecho";
+// Texto de la alerta (máximo 500 caracteres). {HORARIO} se reemplaza por el horario configurado.
+var MENSAJE_ALERTA =
+  "La empresa respeta tu jornada laboral y tu derecho a la desconexión. " +
+  "Estás enviando este correo fuera del horario laboral ({HORARIO}, lunes a viernes). " +
+  "Si decides enviarlo, el envío es voluntario y bajo tu responsabilidad.";
 
-var AVISO_HTML =
-  "<p style='color:#666666;font-size:10pt;font-family:Calibri, Arial, sans-serif;'>" +
-  "<b>La empresa respeta tu jornada laboral y tu derecho a la desconexión.</b><br>" +
-  "Cualquier envío de correos fuera de este horario es voluntario y bajo responsabilidad del colaborador." +
-  "</p><br>";
-
-var TIEMPO_LIMITE_MS = 8000; // si algo no responde en 8 s, se deja enviar igual
+var TIEMPO_LIMITE_MS = 8000; // red de seguridad: si algo falla, se deja enviar
 // ===========================
 
 function log(msg) {
   try { console.log("[AvisoDesconexion] " + msg); } catch (e) {}
 }
 
-log("script cargado v1.2 | horario " + HORA_INICIO.h + ":" + HORA_INICIO.m + " a " + HORA_FIN.h + ":" + HORA_FIN.m);
+function formatoHora(h, m) {
+  var sufijo = h < 12 ? "a.m." : "p.m.";
+  var h12 = h % 12;
+  if (h12 === 0) { h12 = 12; }
+  return h12 + ":" + (m < 10 ? "0" + m : m) + " " + sufijo;
+}
+
+var TEXTO_HORARIO = formatoHora(HORA_INICIO.h, HORA_INICIO.m) + " a " + formatoHora(HORA_FIN.h, HORA_FIN.m);
+
+log("script cargado v2.0 (alerta) | horario " + TEXTO_HORARIO);
 
 // Obligatorio: indica a Outlook que el complemento terminó de inicializarse.
-// Sin esto, la página carga pero Outlook nunca llama al handler.
 Office.onReady(function (info) {
   log("onReady OK | host: " + (info && info.host) + " | plataforma: " + (info && info.platform));
 });
@@ -49,15 +61,16 @@ function esFueraDeHorario(fecha) {
 function onMessageSendHandler(event) {
   var terminado = false;
 
-  function terminar(motivo) {
+  function terminar(opciones, motivo) {
     if (terminado) { return; }
     terminado = true;
     log("fin: " + motivo);
-    event.completed({ allowEvent: true });
+    event.completed(opciones);
   }
 
-  // Red de seguridad: nunca dejar el correo colgado.
-  setTimeout(function () { terminar("tiempo limite alcanzado"); }, TIEMPO_LIMITE_MS);
+  setTimeout(function () {
+    terminar({ allowEvent: true }, "tiempo limite alcanzado");
+  }, TIEMPO_LIMITE_MS);
 
   try {
     var ahora = new Date();
@@ -65,38 +78,21 @@ function onMessageSendHandler(event) {
     log("handler llamado " + ahora.toString() + " | fuera de horario: " + fuera);
 
     if (!fuera) {
-      terminar("dentro del horario");
+      terminar({ allowEvent: true }, "dentro del horario, se envia sin alerta");
       return;
     }
 
-    var item = Office.context.mailbox.item;
-
-    item.body.getAsync(Office.CoercionType.Html, function (resultado) {
-      try {
-        if (resultado.status !== Office.AsyncResultStatus.Succeeded) {
-          terminar("getAsync fallo: " + JSON.stringify(resultado.error));
-          return;
-        }
-
-        var cuerpo = resultado.value || "";
-        if (cuerpo.toLowerCase().indexOf(MARCADOR) !== -1) {
-          terminar("ya tenia el aviso");
-          return;
-        }
-
-        item.body.prependAsync(
-          AVISO_HTML,
-          { coercionType: Office.CoercionType.Html },
-          function (r) {
-            terminar("prependAsync " + r.status + (r.error ? " " + JSON.stringify(r.error) : ""));
-          }
-        );
-      } catch (e2) {
-        terminar("error en callback: " + e2);
-      }
-    });
+    // allowEvent:false + SendMode PromptUser = Outlook muestra la alerta con
+    // "Enviar de todos modos" y "No enviar". La decisión la toma el usuario.
+    terminar(
+      {
+        allowEvent: false,
+        errorMessage: MENSAJE_ALERTA.replace("{HORARIO}", TEXTO_HORARIO)
+      },
+      "fuera del horario, se muestra la alerta"
+    );
   } catch (e) {
-    terminar("error: " + e);
+    terminar({ allowEvent: true }, "error: " + e);
   }
 }
 
